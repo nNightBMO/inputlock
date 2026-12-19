@@ -19,7 +19,7 @@ It is a single static Go binary with no dependencies beyond the standard library
 - **Silent.** No lock screen, no visual change.
 - **Virtual input exceptions.** Devices created through uinput (ydotool, etc.) are *not* grabbed by default, so agents that type or click through virtual devices keep working. Configurable (see below).
 - **Media pause and resume.** On lock, every MPRIS player that is currently *playing* (browsers, Spotify, VLC, ...) is paused. On unlock, exactly those players are resumed. Players that were already paused are left alone.
-- **Microphone mute (optional, off by default).** With `--mute-mic` the recording streams of applications are muted on lock and restored on unlock, without touching the microphone device itself. It can also be compiled out completely. See the Microphone section.
+- **Microphone mute (on by default).** The recording streams of applications are muted on lock and restored on unlock, without touching the microphone device itself. Disable it with `--no-mic`, or compile it out completely. See the Microphone section.
 - **Scriptable and voice-friendly.** Idempotent `lock` / `unlock` / `status` commands let a script or voice assistant control it safely.
 - **Safe by default.** Refuses to start without access to `/dev/input` instead of silently doing nothing, and every external command has a timeout.
 
@@ -28,7 +28,7 @@ It is a single static Go binary with no dependencies beyond the standard library
 - Linux with evdev (`/dev/input/event*`)
 - Go 1.21+ to build
 - Membership in the `input` group to read and grab input devices
-- Optional: `busctl` from systemd (media pause/resume; present on any systemd system), `pw-dump` and `wpctl` from PipeWire/WirePlumber (only for `--mute-mic`), `systemd-inhibit` (inhibitors), `notify-send` (error notification when started from a keybind)
+- Optional: `busctl` from systemd (media pause/resume; present on any systemd system), `pw-dump` and `wpctl` from PipeWire/WirePlumber (microphone mute; skipped with `--no-mic`), `systemd-inhibit` (inhibitors), `notify-send` (error notification when started from a keybind)
 
 ## Build and install
 
@@ -63,10 +63,10 @@ inputlock test      # like toggle, but auto-unlocks after 30 seconds
 | `--timeout SEC` | `0` | Auto-unlock after N seconds (0 = never). Useful as a safety net. |
 | `--exempt-virtual` | `all` | Which uinput devices are *not* grabbed: `all`, `none`, or a comma-separated list of name substrings. |
 | `--grab-virtual` | none | Virtual devices to grab anyway (name substrings). Needed for remappers like keyd/kanata/xremap. |
-| `--mute-mic` | off | Mute applications' recording streams while locked (see Microphone). |
+| `--no-mic` | off | Do not mute the microphone (see Microphone). |
 | `--no-media` | off | Do not touch media at all (no pause, no resume). |
 | `--no-resume` | off | Pause media on lock but do not resume it on unlock. |
-| `--no-mic` | - | Deprecated no-op, kept so old keybinds keep working. |
+| `--mute-mic` | - | Deprecated no-op (muting is the default), kept so old keybinds keep working. |
 
 The unlock combination is matched against **physical key positions** (evdev codes), so it works regardless of keyboard layout. Left and right modifiers are interchangeable. Logs go to `$XDG_RUNTIME_DIR/inputlock.log`.
 
@@ -106,17 +106,17 @@ Note that the unlock combination must then be typed in the remapped keys.
 
 ## Microphone
 
-A microphone is not an evdev input device, so grabbing does not affect it, and by default `inputlock` does not touch it at all.
+A microphone is not an evdev input device, so grabbing does not affect it. `inputlock` mutes recording streams separately; this is on by default and can be turned off with `--no-mic`.
 
-Muting is opt-in with `--mute-mic`. It is done in software, per application: every PipeWire recording stream (`Stream/Input/Audio`) is muted with `wpctl`, and unmuted again on unlock. The microphone device itself, and its firmware, are never touched. New streams that appear while locked are picked up within about 2 seconds. Streams that were already muted before the lock are left alone.
+The mute is on by default and can be turned off with `--no-mic`. It is done in software, per application: every PipeWire recording stream (`Stream/Input/Audio`) is muted with `wpctl`, and unmuted again on unlock. The microphone device itself, and its firmware, are never touched. New streams that appear while locked are picked up within about 2 seconds. Streams that were already muted before the lock are left alone.
 
 **Why not mute the device?** Muting the default source (`wpctl set-mute @DEFAULT_AUDIO_SOURCE@`) goes through the ALSA hardware mixer by default. WirePlumber documents this: `api.alsa.soft-mixer = true` is what "will disable the hardware mixer for volume control and mute". On a USB microphone whose firmware manages its own mute and headphone monitoring, writing to the hardware mixer broke the monitoring until the device was replugged. The earlier versions of this tool did exactly that. If you mute your microphone by hand elsewhere and see similar problems, setting `api.alsa.soft-mixer = true` for that device in a WirePlumber rule is the documented way to keep mute in software.
 
 Limits of the stream-level mute: applications that read the microphone directly through ALSA, bypassing PipeWire, are not muted, and a stream that starts during the lock can hear the microphone for up to 2 seconds. It needs `pw-dump` and `wpctl`; if they are missing, nothing is muted and the reason is logged.
 
-Leaving the microphone untouched (the default) also lets a voice assistant call `inputlock unlock`. While the microphone is live, anyone nearby can talk to the assistant too.
+Running with `--no-mic` leaves the microphone live, which lets a voice assistant call `inputlock unlock`. While the microphone is live, anyone nearby can talk to the assistant too.
 
-To remove the mute code entirely, build with `-tags nomic` (the code is not compiled in, and `--mute-mic` then has no effect), or comment out the `restoreMic = micMute()` line in `main.go`. The microphone code lives in `mic.go`, with no-op stubs in `mic_off.go`.
+To remove the mute code entirely, build with `-tags nomic` (the code is not compiled in, and the mute never happens), or comment out the `restoreMic = micMute()` line in `main.go`. The microphone code lives in `mic.go`, with no-op stubs in `mic_off.go`.
 
 ## Limitations and security notes
 
@@ -126,7 +126,7 @@ To remove the mute code entirely, build with `-tags nomic` (the code is not comp
 - A device already grabbed by another program cannot be grabbed (it is skipped and logged).
 - Only MPRIS players can be paused and resumed. Players without MPRIS (for example mpv without `mpv-mpris`) are not. A player closed during the lock cannot be resumed.
 - The screen stays on and visible. Blanking it is up to your idle daemon (`hypridle`, ...).
-- Behaviour on real hardware (grab, hotplug, inhibitors) has been verified in code and unit tests but depends on your setup. Test with `inputlock test` before relying on it.
+- Tested on real hardware (Arch Linux, Hyprland). Confirmed: grabbed physical input devices do not respond; the unlock combination unlocks before the 30-second `inputlock test` timeout; a USB input device plugged in while locked is grabbed too; MPRIS media is paused on lock.
 
 ## Development
 

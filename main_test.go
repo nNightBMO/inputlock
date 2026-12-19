@@ -1,9 +1,6 @@
 package main
 
-import (
-	"strings"
-	"testing"
-)
+import "testing"
 
 func TestCombo(t *testing.T) {
 	c, err := parseCombo("META+ALT+L")
@@ -40,6 +37,59 @@ func TestIoctlNumbers(t *testing.T) {
 	}
 }
 
+func TestParseMPRISNames(t *testing.T) {
+	out := `:1.10                                       1234 systemd         user :1.10 user@1000.service -       -
+org.freedesktop.Notifications              1500 mako            user :1.15 user@1000.service -       -
+org.mpris.MediaPlayer2.firefox.instance_1_94 2222 firefox        user :1.42 session-3.scope   session -
+org.mpris.MediaPlayer2.spotify              3333 spotify         user :1.50 session-3.scope   session -
+`
+	got := parseMPRISNames(out)
+	if len(got) != 2 || got[0] != "org.mpris.MediaPlayer2.firefox.instance_1_94" || got[1] != "org.mpris.MediaPlayer2.spotify" {
+		t.Errorf("parseMPRISNames = %v", got)
+	}
+	if len(parseMPRISNames("")) != 0 {
+		t.Error("пустой вывод должен давать пустой список")
+	}
+}
+
+func TestParsePlaybackStatus(t *testing.T) {
+	for in, want := range map[string]string{
+		"s \"Playing\"\n": "Playing",
+		"s \"Paused\"\n":  "Paused",
+		"s \"Stopped\"":   "Stopped",
+		"":                "",
+		"i 5":             "",
+	} {
+		if got := parsePlaybackStatus(in); got != want {
+			t.Errorf("parsePlaybackStatus(%q) = %q, ожидалось %q", in, got, want)
+		}
+	}
+}
+
+func TestDaemonArgs(t *testing.T) {
+	has := func(args []string, s string) bool {
+		for _, a := range args {
+			if a == s {
+				return true
+			}
+		}
+		return false
+	}
+	def := options{combo: "META+ALT+L", exempt: "all"}.daemonArgs()
+	if has(def, "--no-mic") || has(def, "--no-media") || has(def, "--no-resume") {
+		t.Errorf("по умолчанию лишних флагов быть не должно: %v", def)
+	}
+	all := options{combo: "A", exempt: "all", noMic: true, noMedia: true, noResume: true}.daemonArgs()
+	for _, f := range []string{"--no-mic", "--no-media", "--no-resume"} {
+		if !has(all, f) {
+			t.Errorf("ожидался флаг %s в %v", f, all)
+		}
+	}
+	if has(all, "--mute-mic") {
+		t.Error("устаревший --mute-mic в демон передаваться не должен")
+	}
+}
+
 func TestPolicy(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -65,49 +115,5 @@ func TestPolicy(t *testing.T) {
 		if got := p.exempts(c.dev, c.virtual); got != c.want {
 			t.Errorf("%s: exempts(%q, %v) = %v, ожидалось %v", c.name, c.dev, c.virtual, got, c.want)
 		}
-	}
-}
-
-func TestMPRISParsing(t *testing.T) {
-	list := `org.mpris.MediaPlayer2.playerctld    - -      -      (activatable) - -
-org.mpris.MediaPlayer2.spotify       86492 spotify user :1.599 user@1000.service - -
-org.mpris.MediaPlayer2.vlc           86500 vlc     user :1.600 user@1000.service - -
-org.example.NotAPlayer               86501 other   user :1.601 user@1000.service - -`
-	got := parseMPRISPlayers([]byte(list))
-	want := []string{"org.mpris.MediaPlayer2.spotify", "org.mpris.MediaPlayer2.vlc"}
-	if len(got) != len(want) {
-		t.Fatalf("плееры: %v, ожидалось %v", got, want)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Errorf("плеер %d: %q, ожидалось %q", i, got[i], want[i])
-		}
-	}
-
-	for in, want := range map[string]string{
-		`s "Playing"`: "Playing",
-		`s "Paused"`:  "Paused",
-		`s "Stopped"`: "Stopped",
-	} {
-		if got := parseMPRISString([]byte(in + "\n")); got != want {
-			t.Errorf("parseMPRISString(%q) = %q, ожидалось %q", in, got, want)
-		}
-	}
-}
-
-func TestDaemonArgs(t *testing.T) {
-	o := options{muteMic: true, noResume: true}
-	args := strings.Join(o.daemonArgs(), " ")
-	for _, want := range []string{"--mute-mic", "--no-resume"} {
-		if !strings.Contains(args, want) {
-			t.Errorf("daemonArgs() = %q, нет %q", args, want)
-		}
-	}
-	if strings.Contains(args, "--no-mic") {
-		t.Errorf("daemonArgs() = %q, не должен содержать устаревший --no-mic", args)
-	}
-
-	if args := strings.Join((options{}).daemonArgs(), " "); strings.Contains(args, "--mute-mic") || strings.Contains(args, "--no-resume") {
-		t.Errorf("по умолчанию daemonArgs() = %q, флаги не ожидались", args)
 	}
 }

@@ -5,85 +5,85 @@ import (
 	"time"
 )
 
-// pauseMedia ставит на паузу MPRIS-плееры, которые сейчас играют, и возвращает
-// список тех, кого поставили на паузу именно мы. Плееры, уже стоявшие на паузе,
-// не трогаем и при разблокировке не запускаем.
+// Медиа: пауза при включении блокировки и возобновление при разблокировке.
 //
-// Работает через D-Bus (busctl из systemd), без playerctl: MPRIS-свойство
-// PlaybackStatus и методы Pause/Play. Плеер без MPRIS (например, mpv без
-// mpv-mpris) не увидим.
-func pauseMedia() []string {
-	const t = 3 * time.Second
+// Работает через MPRIS (D-Bus): так отзываются плееры, браузеры (YouTube и др.),
+// Spotify, VLC и т.д. Плеер без MPRIS (например, mpv без скрипта mpv-mpris)
+// на паузу не встанет.
+//
+// Ставятся на паузу только те плееры, которые в этот момент ИГРАЛИ, и после
+// разблокировки запускаются обратно именно они. Плеер, который уже стоял на паузе,
+// мы не трогаем и не запускаем.
+//
+// Используется busctl из systemd: отдельных пакетов (playerctl) не нужно.
 
-	out, err := runCmd(t, "busctl", "--user", "list", "--no-legend")
-	if err != nil {
-		logf("пауза медиа недоступна: busctl list: %v", err)
-		return nil
-	}
-	players := parseMPRISPlayers(out)
-	var paused []string
-	for _, name := range players {
-		status, err := runCmd(t, "busctl", "--user", "get-property", name,
-			"/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", "PlaybackStatus")
-		if err != nil {
-			logf("медиа: %s: PlaybackStatus: %v", name, err)
-			continue
-		}
-		if parseMPRISString(status) != "Playing" {
-			continue
-		}
-		if _, err := runCmd(t, "busctl", "--user", "call", name,
-			"/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", "Pause"); err != nil {
-			logf("медиа: %s: Pause: %v", name, err)
-			continue
-		}
-		paused = append(paused, name)
-	}
-	if len(players) > 0 {
-		logf("медиа на паузе: %d из %d MPRIS-плееров (busctl)", len(paused), len(players))
-	}
-	return paused
-}
+const (
+	mprisPrefix = "org.mpris.MediaPlayer2."
+	mprisPath   = "/org/mpris/MediaPlayer2"
+	mprisPlayer = "org.mpris.MediaPlayer2.Player"
+	mediaCmdTTL = 3 * time.Second
+)
 
-// resumeMedia запускает обратно ровно те плееры, которые pauseMedia поставил
-// на паузу. Закрытый за время блокировки плеер просто не ответит — это нормально.
-func resumeMedia(paused []string) {
-	const t = 3 * time.Second
-
-	n := 0
-	for _, name := range paused {
-		if _, err := runCmd(t, "busctl", "--user", "call", name,
-			"/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", "Play"); err != nil {
-			logf("медиа: %s: Play: %v", name, err)
-			continue
-		}
-		n++
-	}
-	if len(paused) > 0 {
-		logf("медиа возобновлено: %d из %d плееров (busctl)", n, len(paused))
-	}
-}
-
-// parseMPRISPlayers достаёт имена активных MPRIS-плееров из `busctl --user list
-// --no-legend`. Активируемые, но не запущенные сервисы (PID «-», например
-// playerctld) пропускаем, чтобы не запускать их запросами.
-func parseMPRISPlayers(out []byte) []string {
+// parseMPRISNames достаёт имена MPRIS-плееров из вывода `busctl --user list --no-legend`.
+func parseMPRISNames(out string) []string {
 	var names []string
-	for _, line := range strings.Split(string(out), "\n") {
+	for _, line := range strings.Split(out, "\n") {
 		f := strings.Fields(line)
-		if len(f) < 2 || !strings.HasPrefix(f[0], "org.mpris.MediaPlayer2.") || f[1] == "-" {
-			continue
+		if len(f) > 0 && strings.HasPrefix(f[0], mprisPrefix) {
+			names = append(names, f[0])
 		}
-		names = append(names, f[0])
 	}
 	return names
 }
 
-// parseMPRISString разбирает строковый ответ `busctl get-property` вида `s "Playing"`.
-func parseMPRISString(out []byte) string {
-	s := strings.TrimSpace(string(out))
-	if strings.HasPrefix(s, "s ") {
-		s = strings.TrimSpace(s[2:])
+// parsePlaybackStatus разбирает вывод `busctl get-property ... PlaybackStatus`,
+// вида `s "Playing"`. Пустая строка, если формат неожиданный.
+func parsePlaybackStatus(out string) string {
+	f := strings.Fields(out)
+	if len(f) < 2 || f[0] != "s" {
+		return ""
 	}
-	return strings.Trim(s, `"`)
+	return strings.Trim(f[1], `"`)
+}
+
+// pauseMedia ставит на паузу все играющие MPRIS-плееры и возвращает их имена,
+// чтобы resumeMedia запустил обратно именно их.
+func pauseMedia() []string {
+	out, err := runCmd(mediaCmdTTL, "busctl", "--user", "list", "--no-legend")
+	if err != nil {
+		logf("пауза медиа недоступна (busctl): %v", err)
+		return nil
+	}
+	var paused []string
+	for _, name := range parseMPRISNames(string(out)) {
+		st, err := runCmd(mediaCmdTTL, "busctl", "--user", "get-property", name,
+			mprisPath, mprisPlayer, "PlaybackStatus")
+		if err != nil || parsePlaybackStatus(string(st)) != "Playing" {
+			continue
+		}
+		if _, err := runCmd(mediaCmdTTL, "busctl", "--user", "call", name,
+			mprisPath, mprisPlayer, "Pause"); err != nil {
+			logf("не удалось поставить на паузу %s: %v", name, err)
+			continue
+		}
+		paused = append(paused, name)
+	}
+	logf("на паузу поставлено плееров: %d %v", len(paused), paused)
+	return paused
+}
+
+// resumeMedia запускает обратно плееры, которые поставил на паузу pauseMedia.
+func resumeMedia(names []string) {
+	n := 0
+	for _, name := range names {
+		if _, err := runCmd(mediaCmdTTL, "busctl", "--user", "call", name,
+			mprisPath, mprisPlayer, "Play"); err != nil {
+			logf("не удалось возобновить %s: %v (плеер мог закрыться)", name, err)
+			continue
+		}
+		n++
+	}
+	if len(names) > 0 {
+		logf("возобновлено плееров: %d из %d", n, len(names))
+	}
 }
