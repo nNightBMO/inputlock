@@ -11,8 +11,8 @@
 // Файлы проекта:
 //
 //	main.go     ядро: захват, комбинация, демон, команды
-//	media.go    пауза всех MPRIS-плееров при включении
-//	mic.go      мют микрофона (сборка по умолчанию)
+//	media.go    пауза играющих MPRIS-плееров и их возобновление после разблокировки
+//	mic.go      мют микрофона, только по --mute-mic (сборка по умолчанию)
 //	mic_off.go  заглушки вместо mic.go (сборка с -tags nomic)
 //
 // Если процесс умирает, ядро само снимает захват.
@@ -359,7 +359,7 @@ func logf(format string, a ...any) {
 	fmt.Fprintf(f, "%s %s\n", time.Now().Format("2006-01-02 15:04:05"), fmt.Sprintf(format, a...))
 }
 
-// runCmd запускает внешнюю команду с таймаутом: зависший wpctl/playerctl
+// runCmd запускает внешнюю команду с таймаутом: зависший wpctl/busctl
 // не должен задерживать блокировку.
 func runCmd(timeout time.Duration, name string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -372,8 +372,9 @@ func runCmd(timeout time.Duration, name string, args ...string) ([]byte, error) 
 type options struct {
 	combo    string
 	timeout  time.Duration
-	noMic    bool   // не глушить микрофон (см. mic.go)
-	noMedia  bool   // не ставить медиа на паузу
+	muteMic  bool   // глушить микрофон (по умолчанию НЕ глушим, см. mic.go)
+	noMedia  bool   // не трогать медиа вообще: ни паузы, ни возобновления
+	noResume bool   // ставить на паузу, но после разблокировки не возобновлять
 	exempt   string // all | none | подстроки имён (см. policy)
 	grabVirt string // виртуальные устройства, которые всё равно захватывать
 }
@@ -385,11 +386,14 @@ func (o options) daemonArgs() []string {
 	if o.grabVirt != "" {
 		a = append(a, "--grab-virtual", o.grabVirt)
 	}
-	if o.noMic {
-		a = append(a, "--no-mic")
+	if o.muteMic {
+		a = append(a, "--mute-mic")
 	}
 	if o.noMedia {
 		a = append(a, "--no-media")
+	}
+	if o.noResume {
+		a = append(a, "--no-resume")
 	}
 	return a
 }
@@ -521,22 +525,29 @@ func (l *locker) run() {
 		logf("нет доступа к /dev/input (устройств: %d): добавьте пользователя в группу input", denied)
 		os.Exit(1)
 	}
-	logf("заблокировано, устройств: %d; мют микрофона в сборке: %v", len(l.devs), micMuteBuilt)
+	logf("заблокировано, устройств: %d; мют микрофона: запрошен=%v, вкомпилирован=%v",
+		len(l.devs), l.opt.muteMic, micMuteBuilt)
 
-	// МИКРОФОН (см. mic.go): микрофон не evdev-устройство, захватом он не блокируется,
-	// поэтому глушится отдельно. Чтобы оставить микрофон включённым (например, для
-	// голосового ассистента, который сам вызывает `inputlock unlock`):
-	//   - запуск с флагом --no-mic, или
-	//   - сборка без мюта: go build -tags nomic, или
-	//   - закомментируйте строку `muted = micMute()` ниже.
-	muted := false
-	if !l.opt.noMic {
-		muted = micMute() // МИКРОФОН: закомментируйте эту строку, чтобы убрать мют из кода
+	// МИКРОФОН (см. mic.go): по умолчанию микрофон НЕ трогаем. Микрофон не
+	// evdev-устройство и захватом не блокируется. Мют (--mute-mic) программный:
+	// глушатся потоки записи приложений, само устройство и его прошивка не трогаются
+	// (мют устройства через wpctl шёл в аппаратный микшер и ломал мониторинг USB-микрофона).
+	// Убрать мют из кода совсем: закомментируйте строку `restoreMic = micMute()` ниже
+	// или соберите с -tags nomic (тогда --mute-mic не действует).
+	var restoreMic func()
+	if l.opt.muteMic {
+		if !micMuteBuilt {
+			logf("--mute-mic игнорируется: бинарник собран с -tags nomic")
+		}
+		restoreMic = micMute() // МИКРОФОН: закомментируйте эту строку, чтобы убрать мют из кода
 	}
 
-	// МЕДИА (см. media.go): пауза всех MPRIS-плееров, в фоне, чтобы не задерживать цикл.
+	// МЕДИА (см. media.go): пауза играющих MPRIS-плееров в фоне, чтобы не задерживать
+	// цикл; при разблокировке те же плееры запускаются обратно.
+	var pausedCh chan []string
 	if !l.opt.noMedia {
-		go pauseMedia()
+		pausedCh = make(chan []string, 1)
+		go func() { pausedCh <- pauseMedia() }()
 	}
 
 	tick := time.NewTicker(250 * time.Millisecond)
@@ -573,8 +584,16 @@ loop:
 		l.drain(5 * time.Second)
 	}
 	l.releaseAll()
-	if muted {
-		micRestore()
+	if restoreMic != nil {
+		restoreMic()
+	}
+	if pausedCh != nil && !l.opt.noResume {
+		select { // пауза в фоне могла ещё не закончиться, если разблокировали сразу
+		case paused := <-pausedCh:
+			resumeMedia(paused)
+		case <-time.After(3 * time.Second):
+			logf("не дождался результата паузы медиа, возобновлять нечего")
+		}
 	}
 	logf("разблокировано")
 }
@@ -685,7 +704,8 @@ func startDaemon(o options) {
 	_ = c.Process.Release()
 }
 
-// stopDaemon: SIGTERM демону; он сразу снимает захват и возвращает микрофон.
+// stopDaemon: SIGTERM демону; он сразу снимает захват, возвращает микрофон
+// (если глушили) и возобновляет медиа.
 func stopDaemon(pid int) {
 	if pid > 0 {
 		_ = syscall.Kill(pid, syscall.SIGTERM)
@@ -711,8 +731,10 @@ const usage = `использование: inputlock <команда> [флаг�
   --timeout SEC             авто-разблокировка через SEC секунд (0 = никогда)
   --exempt-virtual all|none|a,b   виртуальные (uinput) устройства, которые не трогаем (по умолчанию all)
   --grab-virtual a,b        виртуальные устройства, которые захватывать всегда (keyd, kanata...)
-  --no-mic                  не глушить микрофон
-  --no-media                не ставить медиа на паузу
+  --mute-mic                глушить микрофон на время блокировки (по умолчанию не трогаем)
+  --no-media                не трогать медиа (ни паузы, ни возобновления)
+  --no-resume               ставить медиа на паузу, но после разблокировки не возобновлять
+  --no-mic                  устаревший флаг, ничего не делает (микрофон и так не глушится)
 `
 
 func main() {
@@ -728,8 +750,12 @@ func main() {
 	fs.IntVar(&timeoutSec, "timeout", 0, "")
 	fs.StringVar(&o.exempt, "exempt-virtual", "all", "")
 	fs.StringVar(&o.grabVirt, "grab-virtual", "", "")
-	fs.BoolVar(&o.noMic, "no-mic", false, "")
+	fs.BoolVar(&o.muteMic, "mute-mic", false, "")
 	fs.BoolVar(&o.noMedia, "no-media", false, "")
+	fs.BoolVar(&o.noResume, "no-resume", false, "")
+	// совместимость: раньше мют был по умолчанию и отключался этим флагом;
+	// существующие кейбинды с --no-mic продолжают работать
+	_ = fs.Bool("no-mic", false, "")
 	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
 	_ = fs.Parse(os.Args[2:])
 

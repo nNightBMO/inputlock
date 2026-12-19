@@ -10,6 +10,5 @@ package main
 // micMuteBuilt: false, мют микрофона в этот бинарник не вкомпилирован.
 const micMuteBuilt = false
 
-func micMute() bool { return false }
-
-func micRestore() {}
+// micMute ничего не делает и возвращает nil (восстанавливать нечего).
+func micMute() (restore func()) { return nil }
