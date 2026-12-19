@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: gofmt
+        run: test -z "$(gofmt -l .)"
+
+      - name: vet
+        run: |
+          go vet ./...
+          go vet -tags nomic ./...
+
+      - name: test
+        run: |
+          go test ./...
+          go test -tags nomic ./...
+
+      - name: build (default)
+        run: CGO_ENABLED=0 go build -ldflags="-s -w" -o inputlock .
+
+      - name: build (nomic)
+        run: CGO_ENABLED=0 go build -tags nomic -ldflags="-s -w" -o inputlock-nomic .
